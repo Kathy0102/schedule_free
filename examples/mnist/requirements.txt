@@ -1,3 +1,5 @@
 torch >= 2
 torchvision
 schedulefree
+tensorboard
+matplotlib

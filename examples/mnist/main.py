@@ -1,11 +1,17 @@
 from __future__ import print_function
 import argparse
+import os
+import sys
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.tensorboard import SummaryWriter
 from torchvision import datasets, transforms
 
-import schedulefree
+# Add project root to Python path to allow importing 'schedulefree'
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+from schedulefree.adamw_schedulefree_variants import AdamWScheduleFreeVariants
 
 
 class Net(nn.Module):
@@ -34,9 +40,10 @@ class Net(nn.Module):
         return output
 
 
-def train(args, model, device, train_loader, optimizer, epoch):
+def train(args, model, device, train_loader, optimizer, epoch, writer):
     model.train()
     optimizer.train()
+    running_loss = 0.0
     for batch_idx, (data, target) in enumerate(train_loader):
         data, target = data.to(device), target.to(device)
         optimizer.zero_grad()
@@ -44,15 +51,32 @@ def train(args, model, device, train_loader, optimizer, epoch):
         loss = F.nll_loss(output, target)
         loss.backward()
         optimizer.step()
+        running_loss += loss.item() * data.size(0)
         if batch_idx % args.log_interval == 0:
+            step = (epoch - 1) * len(train_loader) + batch_idx
             print('Train Epoch: {} [{}/{} ({:.0f}%)]\tLoss: {:.6f}'.format(
                 epoch, batch_idx * len(data), len(train_loader.dataset),
                 100. * batch_idx / len(train_loader), loss.item()))
+            writer.add_scalar('Loss/train', loss.item(), step)
+
+            # Log sequence norms for volatility analysis
+            with torch.no_grad():
+                y_norm, z_norm = 0.0, 0.0
+                for group in optimizer.param_groups:
+                    for p in group['params']:
+                        state = optimizer.state[p]
+                        if 'y' in state and 'z' in state:
+                            y_norm += state['y'].norm().item() ** 2
+                            z_norm += state['z'].norm().item() ** 2
+                writer.add_scalar('SequenceNorm/y_norm', np.sqrt(y_norm), step)
+                writer.add_scalar('SequenceNorm/z_norm', np.sqrt(z_norm), step)
             if args.dry_run:
                 break
+    avg_loss = running_loss / len(train_loader.dataset)
+    return avg_loss
 
 
-def test(model, optimizer, device, test_loader):
+def test(model, optimizer, device, test_loader, epoch, writer):
     model.eval()
     optimizer.eval()
     test_loss = 0
@@ -71,10 +95,14 @@ def test(model, optimizer, device, test_loader):
         test_loss, correct, len(test_loader.dataset),
         100. * correct / len(test_loader.dataset)))
 
+    writer.add_scalar('Loss/test', test_loss, epoch)
+    writer.add_scalar('Accuracy/test', 100. * correct / len(test_loader.dataset), epoch)
+    return test_loss, 100. * correct / len(test_loader.dataset)
+
 
 def main():
     # Training settings
-    parser = argparse.ArgumentParser(description='PyTorch MNIST Example')
+    parser = argparse.ArgumentParser(description='PyTorch MNIST Example (Schedule-Free Variants)')
     parser.add_argument('--batch-size', type=int, default=64, metavar='N',
                         help='input batch size for training (default: 64)')
     parser.add_argument('--test-batch-size', type=int, default=1000, metavar='N',
@@ -83,6 +111,8 @@ def main():
                         help='number of epochs to train (default: 14)')
     parser.add_argument('--lr', type=float, default=0.0025, metavar='LR',
                         help='learning rate (default: 0.0025)')
+    parser.add_argument('--weight-decay', type=float, default=0.01,
+                        help='weight decay value (default: 0.01)')
     parser.add_argument('--no-cuda', action='store_true', default=False,
                         help='disables CUDA training')
     parser.add_argument('--no-mps', action='store_true', default=False,
@@ -91,10 +121,14 @@ def main():
                         help='quickly check a single pass')
     parser.add_argument('--seed', type=int, default=1, metavar='S',
                         help='random seed (default: 1)')
-    parser.add_argument('--log-interval', type=int, default=200, metavar='N',
+    parser.add_argument('--log-interval', type=int, default=10, metavar='N',
                         help='how many batches to wait before logging training status')
     parser.add_argument('--save-model', action='store_true', default=False,
                         help='For Saving the current Model')
+    parser.add_argument('--decay_on', type=str, default='y', choices=['y', 'x', 'z', 'ema_z'],
+                        help='Where to apply weight decay')
+    parser.add_argument('--log_dir', type=str, default='mnist_logs',
+                        help='Directory for TensorBoard logs and results')
     args = parser.parse_args()
     use_cuda = not args.no_cuda and torch.cuda.is_available()
     use_mps = not args.no_mps and torch.backends.mps.is_available()
@@ -121,22 +155,55 @@ def main():
         transforms.ToTensor(),
         transforms.Normalize((0.1307,), (0.3081,))
         ])
-    dataset1 = datasets.MNIST('../data', train=True, download=True,
+    data_path = os.path.join(os.path.dirname(__file__), '..', 'data')
+    dataset1 = datasets.MNIST(data_path, train=True, download=True,
                        transform=transform)
-    dataset2 = datasets.MNIST('../data', train=False,
+    dataset2 = datasets.MNIST(data_path, train=False,
                        transform=transform)
     train_loader = torch.utils.data.DataLoader(dataset1,**train_kwargs)
     test_loader = torch.utils.data.DataLoader(dataset2, **test_kwargs)
 
     model = Net().to(device)
-    optimizer = schedulefree.AdamWScheduleFree(model.parameters(), lr=args.lr)
+    optimizer = AdamWScheduleFreeVariants(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        decay_on=args.decay_on,
+    )
+
+    log_path = os.path.join(args.log_dir, f'decay_{args.decay_on}_seed_{args.seed}')
+    os.makedirs(log_path, exist_ok=True)
+    writer = SummaryWriter(log_path)
+
+    best_accuracy = 0.0
+    final_accuracy = 0.0
+    epoch_results_file = os.path.join(log_path, 'epoch_results.csv')
+    if not os.path.exists(epoch_results_file):
+        with open(epoch_results_file, 'w') as f:
+            f.write('epoch,train_loss,test_loss,accuracy\n')
 
     for epoch in range(1, args.epochs + 1):
-        train(args, model, device, train_loader, optimizer, epoch)
-        test(model, optimizer, device, test_loader)
+        train_loss = train(args, model, device, train_loader, optimizer, epoch, writer)
+        test_loss, accuracy = test(model, optimizer, device, test_loader, epoch, writer)
+        final_accuracy = accuracy
 
-    if args.save_model:
-        torch.save(model.state_dict(), "mnist_cnn.pt")
+        with open(epoch_results_file, 'a') as f:
+            f.write(f'{epoch},{train_loss:.6f},{test_loss:.6f},{accuracy:.4f}\n')
+
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            if args.save_model:
+                optimizer.eval()
+                torch.save(model.state_dict(), os.path.join(log_path, 'best_model.pt'))
+
+    results_file = os.path.join(args.log_dir, 'results.csv')
+    is_new_file = not os.path.exists(results_file)
+    with open(results_file, 'a') as f:
+        if is_new_file:
+            f.write('decay_on,seed,final_accuracy\n')
+        f.write(f'{args.decay_on},{args.seed},{final_accuracy}\n')
+
+    writer.close()
 
 
 if __name__ == '__main__':
