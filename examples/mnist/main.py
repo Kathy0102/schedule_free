@@ -100,6 +100,43 @@ def test(model, optimizer, device, test_loader, epoch, writer):
     return test_loss, 100. * correct / len(test_loader.dataset)
 
 
+def compute_sequence_norms(optimizer):
+    x_norm, y_norm, z_norm = 0.0, 0.0, 0.0
+    with torch.no_grad():
+        for group in optimizer.param_groups:
+            for p in group['params']:
+                state = optimizer.state[p]
+                if 'x' in state and 'y' in state and 'z' in state:
+                    x_norm += state['x'].norm().item() ** 2
+                    y_norm += state['y'].norm().item() ** 2
+                    z_norm += state['z'].norm().item() ** 2
+    return np.sqrt(x_norm), np.sqrt(y_norm), np.sqrt(z_norm)
+
+
+def compute_layer_stats(model, optimizer):
+    rows = []
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            state = optimizer.state.get(p, {})
+            if 'x' in state and 'y' in state and 'z' in state:
+                x = state['x']
+                y = state['y']
+                z = state['z']
+                rows.append({
+                    'param': name,
+                    'x_norm': float(x.norm().item()),
+                    'y_norm': float(y.norm().item()),
+                    'z_norm': float(z.norm().item()),
+                    'x_mean': float(x.mean().item()),
+                    'x_std': float(x.std().item()),
+                    'y_mean': float(y.mean().item()),
+                    'y_std': float(y.std().item()),
+                    'z_mean': float(z.mean().item()),
+                    'z_std': float(z.std().item()),
+                })
+    return rows
+
+
 def main():
     # Training settings
     parser = argparse.ArgumentParser(description='PyTorch MNIST Example (Schedule-Free Variants)')
@@ -113,6 +150,10 @@ def main():
                         help='learning rate (default: 0.0025)')
     parser.add_argument('--weight-decay', type=float, default=0.01,
                         help='weight decay value (default: 0.01)')
+    parser.add_argument('--ema-gamma', type=float, default=0.99,
+                        help='ema gamma for ema_z (default: 0.99)')
+    parser.add_argument('--weight-lr-power', type=float, default=2.0,
+                        help='weight lr power for x averaging (default: 2.0)')
     parser.add_argument('--no-cuda', action='store_true', default=False,
                         help='disables CUDA training')
     parser.add_argument('--no-mps', action='store_true', default=False,
@@ -168,6 +209,8 @@ def main():
         model.parameters(),
         lr=args.lr,
         weight_decay=args.weight_decay,
+        ema_gamma=args.ema_gamma,
+        weight_lr_power=args.weight_lr_power,
         decay_on=args.decay_on,
     )
 
@@ -180,21 +223,40 @@ def main():
     epoch_results_file = os.path.join(log_path, 'epoch_results.csv')
     if not os.path.exists(epoch_results_file):
         with open(epoch_results_file, 'w') as f:
-            f.write('epoch,train_loss,test_loss,accuracy\n')
+            f.write('epoch,train_loss,test_loss,accuracy,x_norm,y_norm,z_norm\n')
+    layer_stats_file = os.path.join(log_path, 'layer_stats.csv')
+    if not os.path.exists(layer_stats_file):
+        with open(layer_stats_file, 'w') as f:
+            f.write('epoch,param,x_norm,y_norm,z_norm,x_mean,x_std,y_mean,y_std,z_mean,z_std\n')
 
     for epoch in range(1, args.epochs + 1):
         train_loss = train(args, model, device, train_loader, optimizer, epoch, writer)
         test_loss, accuracy = test(model, optimizer, device, test_loader, epoch, writer)
         final_accuracy = accuracy
 
+        x_norm, y_norm, z_norm = compute_sequence_norms(optimizer)
+        writer.add_scalar('SequenceNorm/x_norm_epoch', x_norm, epoch)
+        writer.add_scalar('SequenceNorm/y_norm_epoch', y_norm, epoch)
+        writer.add_scalar('SequenceNorm/z_norm_epoch', z_norm, epoch)
+
         with open(epoch_results_file, 'a') as f:
-            f.write(f'{epoch},{train_loss:.6f},{test_loss:.6f},{accuracy:.4f}\n')
+            f.write(f'{epoch},{train_loss:.6f},{test_loss:.6f},{accuracy:.4f},{x_norm:.6f},{y_norm:.6f},{z_norm:.6f}\n')
 
         if accuracy > best_accuracy:
             best_accuracy = accuracy
             if args.save_model:
                 optimizer.eval()
                 torch.save(model.state_dict(), os.path.join(log_path, 'best_model.pt'))
+
+        layer_rows = compute_layer_stats(model, optimizer)
+        if layer_rows:
+            with open(layer_stats_file, 'a') as f:
+                for row in layer_rows:
+                    f.write(
+                        f"{epoch},{row['param']},{row['x_norm']:.6f},{row['y_norm']:.6f},{row['z_norm']:.6f},"
+                        f"{row['x_mean']:.6f},{row['x_std']:.6f},{row['y_mean']:.6f},{row['y_std']:.6f},"
+                        f"{row['z_mean']:.6f},{row['z_std']:.6f}\n"
+                    )
 
     results_file = os.path.join(args.log_dir, 'results.csv')
     is_new_file = not os.path.exists(results_file)

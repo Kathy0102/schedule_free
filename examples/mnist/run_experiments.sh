@@ -4,13 +4,6 @@
 # in the AdamWScheduleFreeVariants optimizer.
 
 set -e
-
-# --- Configuration ---
-# Activate your Python environment (e.g., conda or venv)
-# Example for conda:
-# source /path/to/your/conda/etc/profile.d/conda.sh
-# conda activate your_env_name
-
 LOG_DIR_BASE="mnist_logs"
 EPOCHS=14
 BATCH_SIZE=64
@@ -39,8 +32,10 @@ mkdir -p "$LOG_DIR_BASE"
 mkdir -p "$LOG_DIR_BASE/lsf_logs"
 echo "Running experiments, logs will be saved in $(pwd)/${LOG_DIR_BASE}"
 
-# Clean up previous results summary
-rm -f "${LOG_DIR_BASE}/results.csv"
+# Clean up previous results summary (optional)
+if [ "${RESET_RESULTS:-0}" -eq 1 ]; then
+  rm -f "${LOG_DIR_BASE}/results.csv"
+fi
 
 for decay_type in "${DECAY_TYPES[@]}"
 do
@@ -95,5 +90,6 @@ echo "All experiments finished."
 echo "Final results summary saved in ${LOG_DIR_BASE}/results.csv"
 if [ "$LSF_SUBMIT" -eq 0 ]; then
   python plot_results.py --log-dir ${LOG_DIR_BASE}
+  python plot_results.py --log-dir ${LOG_DIR_BASE} --plot-norms
 fi
 echo "To visualize results, run: tensorboard --logdir ${LOG_DIR_BASE}"
